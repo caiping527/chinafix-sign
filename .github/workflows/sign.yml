@@ -23,9 +23,14 @@ jobs:
         run: python chinafix_sign.py
         env:
           CHINAFIX_COOKIE: ${{ secrets.CHINAFIX_COOKIE }}
+          # 账号密码：Cookie 到期/失效时自动登录续期（验证码用 ddddocr 识别）
+          CHINAFIX_USER: ${{ secrets.CHINAFIX_USER }}
+          CHINAFIX_PASS: ${{ secrets.CHINAFIX_PASS }}
+          # 自动续期后回写 Secret 用（PAT 需含 repo + actions:write）
+          GH_PAT: ${{ secrets.GH_PAT }}
           RANDOM_DELAY: ${{ secrets.RANDOM_DELAY }}     # 随机延迟最大分钟数，如 30；不配置=不延迟
-          COOKIE_SET_DATE: ${{ secrets.COOKIE_SET_DATE }}# 上次设置Cookie日期 YYYY-MM-DD，用于到期提醒（不想要提醒就别配）
-          REMIND_BEFORE: ${{ secrets.REMIND_BEFORE }}  # 提前几天提醒更换，默认 27
+          COOKIE_SET_DATE: ${{ secrets.COOKIE_SET_DATE }}# 上次设置Cookie日期 YYYY-MM-DD，用于到期判断/提醒
+          REMIND_BEFORE: ${{ secrets.REMIND_BEFORE }}  # 提前几天触发自动续期/提醒，默认 25
           # —— 可选通知，按需在 Secrets 中配置，不配置可留空 ——
           QYWX_AM: ${{ secrets.QYWX_AM }}              # 企业微信自建应用（与青龙 QYWX_AM 同字符串）
           SENDKEY: ${{ secrets.SENDKEY }}              # Server酱 SendKey

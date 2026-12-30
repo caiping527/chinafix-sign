@@ -3,9 +3,12 @@
 """
 迅维网 (chinafix.com) 每日自动签到
 -------------------------------------------------
-认证方式：浏览器 Cookie（存放在 GitHub Secrets 的 CHINAFIX_COOKIE）
-不使用账号密码自动登录，因为 chinafix 登录带验证码 + 风控，
-自动登录脆弱且可能导致账号被临时锁定；而签到本身仅需 3 个 GET 请求。
+认证方式（优先）：浏览器 Cookie（存放在 GitHub Secrets 的 CHINAFIX_COOKIE）
+认证方式（兜底/续期）：账号密码自动登录（CHINAFIX_USER / CHINAFIX_PASS）
+  迅维登录带图形验证码，这里用 ddddocr 识别后提交，失败换图重试；
+  成功后把新 Cookie 通过 GH_PAT 写回 Secret（CHINAFIX_COOKIE + COOKIE_SET_DATE），
+  这样 Cookie 快到期（默认用满 25 天）或失效时能自动续上，无需人工抓包。
+  没有配置账号密码时，行为与旧版一致：只用 Cookie，失败推提醒。
 
 支持：
   * 单账号 / 多账号（Secret 中每行一个账号的 Cookie，可写 "备注|Cookie"）
@@ -14,12 +17,17 @@
   * 失败自动重试一次以过滤偶发抖动；支持随机延迟（RANDOM_DELAY）
 """
 
+import io
+import json
 import os
 import re
 import sys
 import time
 import random
 import html as html_lib
+import base64
+import subprocess
+import shutil
 from datetime import datetime, timezone, timedelta
 
 import requests
@@ -42,6 +50,141 @@ COOKIE_HOWTO = (
     "6. GitHub 仓库 Settings → Secrets and variables → Actions，点 CHINAFIX_COOKIE 铅笔，粘贴保存；\n"
     "7. Actions → chinafix-sign → Run workflow。"
 )
+
+# --------------------------------------------------------------------------
+# 自动登录（账号密码 + 图形验证码 OCR），用于 Cookie 快到期/失效时自动续期
+# --------------------------------------------------------------------------
+LOGIN_PAGE = BASE + "/member.php?mod=logging&action=login"
+COOKIE_NAMES_TO_KEEP = (
+    "authsyncloginabc", "Lhci_e215_auth", "Lhci_e215_saltkey",
+    "Lhci_e215_lastvisit", "Lhci_e215_lastact", "Lhci_e215_ulastactivity",
+    "Lhci_e215_lip", "Lhci_e215_checkfollow", "Lhci_e215_lastcheckfeed",
+    "Lhci_e215_sig", "SERVERID",
+)
+
+
+def _ocr_engine():
+    """懒加载 ddddocr；没装或加载失败返回 None（不影响纯 Cookie 模式）。"""
+    try:
+        import ddddocr
+        return ddddocr.DdddOcr(show_ad=False)
+    except Exception as e:
+        print("[自动登录] ddddocr 不可用：%s" % (str(e)[:120]))
+        return None
+
+
+def _cookie_str(cookies):
+    """把 requests 的 cookie dict 拼成 Cookie 头；只保留迅维会话相关的键。"""
+    out = []
+    for k, v in cookies.items():
+        if k in COOKIE_NAMES_TO_KEEP or k.startswith("Lhci_") or k.startswith("auth"):
+            out.append("%s=%s" % (k, v))
+    return "; ".join(out)
+
+
+def login_get_cookie(username, password, max_attempts=4):
+    """账号密码自动登录，返回 (cookie_str, 用户名/说明)。
+
+    流程：GET 登录页拿 loginhash/formhash → 取图形验证码 → ddddocr 识别 →
+    POST 登录 → 判断“欢迎您回来”。验证码识别错会换一张重试（最多 max_attempts 次）。
+    """
+    ocr = _ocr_engine()
+    if ocr is None:
+        return None, "ddddocr 不可用，无法自动识别验证码"
+
+    last_err = "未知"
+    for attempt in range(1, max_attempts + 1):
+        try:
+            s = requests.Session()
+            s.headers.update({
+                "User-Agent": UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+            })
+            r = s.get(LOGIN_PAGE, timeout=25)
+            page = r.content.decode("gb18030", "replace")
+            m_lh = re.search(r'loginhash=([A-Za-z0-9]+)', page)
+            m_fh = re.search(r'name="formhash" value="([^"]+)"', page)
+            m_ss = re.search(r"updateseccode\('([^']+)'", page)
+            if not (m_lh and m_fh and m_ss):
+                last_err = "登录页结构无法解析（缺 loginhash/formhash/seccode）"
+                time.sleep(1.2)
+                continue
+            lh, fh, idhash = m_lh.group(1), m_fh.group(1), m_ss.group(1)
+
+            # 注册验证码会话 + 取图
+            s.get(BASE + "/misc.php?mod=seccode&action=update&idhash=%s&0.%d&inajax=1"
+                  % (idhash, int(time.time() * 1000)),
+                  headers={"Referer": LOGIN_PAGE, "X-Requested-With": "XMLHttpRequest"}, timeout=25)
+            img = s.get(BASE + "/misc.php?mod=seccode&action=image&idhash=%s&0.%d"
+                        % (idhash, int(time.time() * 1000)),
+                        headers={"Referer": LOGIN_PAGE}, timeout=25)
+            code = ocr.classification(img.content).strip()
+            if not code:
+                last_err = "验证码识别为空"
+                time.sleep(1.2)
+                continue
+
+            data = {
+                "formhash": fh, "referer": BASE + "/", "loginfield": "username",
+                "username": username, "password": password, "questionid": "0",
+                "answer": "", "cookietime": "2592000", "seccodehash": idhash,
+                "seccodemodid": "member::logging", "seccodeverify": code,
+            }
+            url = (BASE + "/member.php?mod=logging&action=login&loginsubmit=yes"
+                   "&loginhash=%s&inajax=1" % lh)
+            r2 = s.post(url, data=data, headers={
+                "Referer": LOGIN_PAGE, "X-Requested-With": "XMLHttpRequest", "Origin": BASE,
+            }, timeout=25)
+            txt = r2.content.decode("gb18030", "replace")
+            if "欢迎您回来" in txt:
+                cookie = _cookie_str(s.cookies.get_dict())
+                if "auth" in cookie:
+                    m_who = re.search(r'欢迎您回来[，,]\s*([^，,<]{1,30})', txt)
+                    who = m_who.group(1).strip() if m_who else ""
+                    print("[自动登录] 第 %d 次成功，验证码=%r %s" % (attempt, code, who))
+                    return cookie, who
+                last_err = "登录成功但 Cookie 里没有 auth 字段"
+            else:
+                m_err = re.search(r'(抱歉[^<\']{0,30}|验证码[^<\']{0,20}|密码[^<\']{0,24}错误|尝试[^<\']{0,20})', txt)
+                last_err = (m_err.group(1) if m_err else txt[:80].replace("\n", " ")).strip()
+                print("[自动登录] 第 %d 次失败：%s" % (attempt, last_err))
+        except requests.RequestException as e:
+            last_err = "网络异常：%s" % str(e)[:100]
+        except Exception as e:  # 解析/OCR 意外
+            last_err = "异常：%s" % str(e)[:100]
+        time.sleep(1.5)
+    return None, last_err
+
+
+def push_secret_via_gh(name, value):
+    """用 GH_PAT 把值写回当前仓库的 Secret（gh secret set，值走 stdin，不落日志）。
+    返回 (ok, msg)。没有 GH_PAT 时返回 (False, '未配置 GH_PAT')。"""
+    token = (os.environ.get("GH_PAT") or "").strip()
+    repo = (os.environ.get("GH_REPO") or os.environ.get("GITHUB_REPOSITORY") or "").strip()
+    if not token or not repo:
+        return False, "未配置 GH_PAT / GH_REPO"
+    gh = shutil.which("gh") or "gh"
+    try:
+        env = dict(os.environ)
+        env["GH_TOKEN"] = token
+        r = subprocess.run([gh, "secret", "set", name, "--repo", repo],
+                           input=value, capture_output=True, text=True, timeout=90, env=env,
+                           encoding="utf-8", errors="replace")
+        if r.returncode == 0:
+            return True, "已回写 %s" % name
+        return False, ((r.stderr or r.stdout or "").strip()[:160] or "gh 返回非 0")
+    except Exception as e:
+        return False, "调用 gh 失败：%s" % type(e).__name__
+
+
+def push_new_cookie(cookie):
+    """自动登录成功后，把新 Cookie 和设置日期写回 Secret，供后续每天直接使用。"""
+    ok1, m1 = push_secret_via_gh("CHINAFIX_COOKIE", cookie)
+    today = datetime.now(CN_TZ).strftime("%Y-%m-%d")
+    ok2, m2 = push_secret_via_gh("COOKIE_SET_DATE", today)
+    print("[自动登录] 回写 Secret：%s（%s）；COOKIE_SET_DATE=%s（%s）" % (m1, "ok" if ok1 else "fail", today, "ok" if ok2 else "fail"))
+    return ok1
 
 
 # --------------------------------------------------------------------------
@@ -300,13 +443,12 @@ def run_with_retry(cookie, label):
 
 def main():
     raw = os.getenv("CHINAFIX_COOKIE", "").strip()
-    if not raw:
-        print("未配置 CHINAFIX_COOKIE（GitHub 仓库 Settings → Secrets → Actions）")
-        sys.exit(1)
+    cf_user = os.getenv("CHINAFIX_USER", "").strip()
+    cf_pass = os.getenv("CHINAFIX_PASS", "").strip()
 
-    accounts = load_accounts(raw)
-    if not accounts:
-        print("CHINAFIX_COOKIE 中没有解析到有效 Cookie")
+    accounts = load_accounts(raw) if raw else []
+    if not accounts and not (cf_user and cf_pass):
+        print("未配置 CHINAFIX_COOKIE，也没有配置 CHINAFIX_USER / CHINAFIX_PASS，无法签到")
         sys.exit(1)
 
     # 随机延迟（分钟）：在固定的定时触发后，先随机等待 RANDOM_DELAY 分钟内的一段时间再签，
@@ -320,8 +462,51 @@ def main():
         print("随机延迟 %d分%d秒 后开始签到……" % (wait_s // 60, wait_s % 60))
         time.sleep(wait_s)
 
+    # ---- Cookie 到期/失效时自动登录续期 ----
+    # 触发条件（满足任一，且配置了账号密码）：
+    #   1) Cookie 年龄 >= REMIND_BEFORE 天（默认 25，早于约 30 天过期，提前换新）；
+    #   2) Cookie 失效/未登录导致签到时明确提示要更新 Cookie（见下）。
+    # 自动登录成功后把新 Cookie 回写 Secret，后续每天直接用新的。
+    set_date = os.getenv("COOKIE_SET_DATE", "").strip()
+    try:
+        remind_before = int(os.getenv("REMIND_BEFORE", "25").strip())
+    except ValueError:
+        remind_before = 25
+    cookie_age = -1
+    if set_date:
+        try:
+            cookie_age = (datetime.now(CN_TZ).date() - datetime.strptime(set_date, "%Y-%m-%d").date()).days
+        except ValueError:
+            print("COOKIE_SET_DATE 格式应为 YYYY-MM-DD，已忽略")
+    else:
+        try:
+            cookie_age = int(os.getenv("COOKIE_AGE_DAYS", "").strip())
+        except ValueError:
+            cookie_age = -1
+
+    auto_login_note = ""
+    need_login = (cookie_age >= remind_before) if cookie_age >= 0 else False
+    if need_login:
+        if cf_user and cf_pass:
+            print("[自动登录] Cookie 已使用 %d 天（>= %d），尝试自动登录续期……" % (cookie_age, remind_before))
+            new_cookie, who = login_get_cookie(cf_user, cf_pass)
+            if new_cookie:
+                accounts = [(who or "账号1", new_cookie)] + accounts[1:]
+                push_new_cookie(new_cookie)
+                auto_login_note = "已自动登录续期（%s）" % (who or "成功")
+            else:
+                auto_login_note = "自动登录续期失败：%s" % who
+        else:
+            auto_login_note = "Cookie 已使用 %d 天，未配置账号密码，无法自动续期" % cookie_age
+
+    if not accounts:
+        print("Cookie 为空，且自动登录未配置或失败")
+        sys.exit(1)
+
     now = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M")
     lines = ["时间：%s" % now, ""]
+    if auto_login_note:
+        lines.append("[" + auto_login_note + "]")
     ok_count = 0
     results = []
 
@@ -329,6 +514,17 @@ def main():
         if i > 0:
             time.sleep(3)
         ok, label, msg, stats = run_with_retry(cookie, label)
+        # Cookie 已失效/未登录：如果配了账号密码，立刻自动登录换新 Cookie 再签一次
+        if (not ok) and ("Cookie 已失效" in msg or "未登录" in msg) and cf_user and cf_pass:
+            print("[自动登录] 检测到 %s，自动登录换新 Cookie 后重试……" % msg)
+            new_cookie, who = login_get_cookie(cf_user, cf_pass)
+            if new_cookie:
+                push_new_cookie(new_cookie)
+                accounts[i] = (label, new_cookie)
+                ok, label, msg, stats = run_with_retry(new_cookie, who or label)
+                auto_login_note = "自动登录续期（%s）后签到成功" % (who or "成功")
+            else:
+                auto_login_note = "Cookie 失效，自动登录也失败：%s" % who
         results.append(ok)
         if ok:
             ok_count += 1
@@ -343,7 +539,7 @@ def main():
         )
         print(lines[-1])
         if stats:
-            print(lines[-1] if False else "    stats:", stats)
+            print("    stats:", stats)
 
     total = len(accounts)
     lines.append("")
@@ -354,30 +550,25 @@ def main():
     # 通知策略：默认【成功不通知，失败才通知】。
     push_title = push_content = None
     if ok_count < total:
-        push_title = "迅维网签到失败（成功 %d/%d），请更新 Cookie" % (ok_count, total)
-        push_content = content + "\n\n" + COOKIE_HOWTO
+        if cf_user and cf_pass and "自动登录" in (auto_login_note or ""):
+            push_title = "迅维网签到失败（成功 %d/%d），自动登录续期也未成功" % (ok_count, total)
+            push_content = content + "\n\n请检查账号密码是否变更，或手动抓 Cookie 更新 CHINAFIX_COOKIE。\n\n" + COOKIE_HOWTO
+        else:
+            push_title = "迅维网签到失败（成功 %d/%d），请更新 Cookie" % (ok_count, total)
+            push_content = content + "\n\n" + COOKIE_HOWTO
 
-    # 可选“到期提醒”（定时更换）：设置 COOKIE_SET_DATE=YYYY-MM-DD（上次登录/设置 Cookie 的日期），
-    # 当 Cookie 年龄达到 REMIND_BEFORE（默认 27 天）时，即使当天签到成功也推送一次提醒，
-    # 让你在约 30 天到期前主动更换。不设置日期则不提醒，保持成功静默。
-    set_date = os.getenv("COOKIE_SET_DATE", "").strip()
-    if push_title is None and set_date:
-        try:
-            d0 = datetime.strptime(set_date, "%Y-%m-%d").date()
-            age = (datetime.now(CN_TZ).date() - d0).days
-            try:
-                remind_before = int(os.getenv("REMIND_BEFORE", "27").strip())
-            except ValueError:
-                remind_before = 27
-            if age >= remind_before:
-                push_title = "迅维 Cookie 已使用 %d 天，即将到期，请抽空更新" % age
-                push_content = (
-                    "上次设置 Cookie 的日期：%s，距今 %d 天。\n"
-                    "迅维“记住登录”有效期约 30 天，建议在失效前重新登录抓 Cookie 并更新 Secret，"
-                    "以免漏签。\n\n当天签到结果：成功 %d/%d。"
-                    % (set_date, age, ok_count, total))
-        except ValueError:
-            print("COOKIE_SET_DATE 格式应为 YYYY-MM-DD，已忽略到期提醒")
+    # 到期提醒兜底：如果到了提醒日但没配账号密码，或自动登录失败，仍然推一条人工提醒
+    if push_title is None and set_date and cookie_age >= remind_before and not (cf_user and cf_pass):
+        push_title = "迅维 Cookie 已使用 %d 天，即将到期，请抽空更新" % cookie_age
+        push_content = (
+            "上次设置 Cookie 的日期：%s，距今 %d 天。\n"
+            "迅维“记住登录”有效期约 30 天，建议在失效前重新登录抓 Cookie 并更新 Secret，"
+            "以免漏签。\n\n当天签到结果：成功 %d/%d。"
+            % (set_date, cookie_age, ok_count, total))
+    elif push_title is None and auto_login_note.startswith("自动登录续期失败"):
+        # 到期自动登录失败：推提醒让人工接手，别等第二天失效
+        push_title = "迅维 Cookie 到期自动续期失败，请手动更新"
+        push_content = content + "\n\n" + COOKIE_HOWTO
 
     if push_title:
         send_notify(push_title, push_content)
