@@ -17,6 +17,22 @@
 | 运行方式 | GitHub Actions 每天自动，约北京 01:30 |
 | 本机要求 | 无。不用开机、不用开客户端 |
 | 失败通知 | 推企业微信（只推失败） |
+| Cookie 续期 | Cookie 用满约 25 天或失效时，自动用账号密码 + OCR 登录换新 Cookie 并回写 Secret，无需人工抓包 |
+
+---
+
+## 自动续期（Cookie 到期不用手动抓了）
+
+在 Secrets 里配好 `CHINAFIX_USER` / `CHINAFIX_PASS` / `GH_PAT` 后：
+
+- Cookie 年龄达到 `REMIND_BEFORE`（默认 25 天，早于约 30 天过期）→ 自动用账号密码登录；
+- 登录遇到图形验证码时，用 `ddddocr` 识别，识别错会自动换图重试（最多 4 次）；
+- 登录成功后把新 Cookie 写回 `CHINAFIX_COOKIE`，同时把 `COOKIE_SET_DATE` 更新为当天；
+- 若某天签到发现 Cookie 已失效，也会立刻自动登录换新再签一次；
+- 自动登录也失败时，照旧推企业微信提醒人工处理。
+
+`GH_PAT` 需要 `repo` + `actions:write` 权限（github.com → Settings → Developer settings → Personal access tokens，或用 `gh auth token` 的本机令牌）。
+不配账号密码也能跑，只是退回“Cookie 失效只提醒”的旧行为。
 
 ---
 
@@ -69,6 +85,9 @@ requirements.txt              Python 依赖
 | Actions 红叉 | 账号凭据失效 | 重新登录后更新 Secret |
 | 提示需要验证码 | 触发风控 | 停一天，或换网络手动登录一次 |
 | 心跳 down | 当天没跑 | Actions → Run workflow 补签 |
+| 日志“自动登录续期失败” | 密码被改 / 验证码连错 | 核对 `CHINAFIX_USER`/`CHINAFIX_PASS`，或手动抓一次 Cookie |
+
+Secrets 一览：`CHINAFIX_COOKIE`（当前 Cookie）、`CHINAFIX_USER` / `CHINAFIX_PASS`（自动登录用）、`GH_PAT`（回写 Secret 用）、`COOKIE_SET_DATE`（最近一次换 Cookie 的日期，自动维护）、`QYWX_AM`（失败通知）。
 
 ---
 
